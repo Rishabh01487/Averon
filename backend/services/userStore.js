@@ -250,11 +250,21 @@ async function createSession(userId, refreshToken, expiresAt, sqliteDB) {
 async function findSession(refreshToken, sqliteDB) {
   if (isMongoEnabled()) {
     const db = getDb();
-    const session = await db.collection('sessions').findOne({ refresh_token: refreshToken });
+    // Prefer a non-revoked row: legacy tokens minted in the same second used
+    // to be identical, so a user could have both a revoked and a valid row.
+    const session = await db.collection('sessions')
+      .find({ refresh_token: refreshToken })
+      .sort({ is_revoked: 1 })
+      .limit(1)
+      .next()
+      .catch(() => null);
     if (session) return session;
   }
   if (sqliteDB) {
-    return sqliteDB.queryOne('SELECT * FROM sessions WHERE refresh_token = ?', [refreshToken]);
+    return sqliteDB.queryOne(
+      'SELECT * FROM sessions WHERE refresh_token = ? ORDER BY is_revoked ASC LIMIT 1',
+      [refreshToken]
+    );
   }
   return null;
 }

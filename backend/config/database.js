@@ -31,6 +31,7 @@ async function initDatabase() {
 
   // Enable WAL-like behavior (not actual WAL in sql.js, but we persist frequently)
   createSchema();
+  runMigrations();
   seedDefaults();
   persist();
 
@@ -41,6 +42,27 @@ async function initDatabase() {
 }
 
 // ── SCHEMA ───────────────────────────────────────────────────────────────────
+
+// ── Migrations (idempotent — safe on every boot) ───────────────────────────
+// The users table gained a kyc_tier column that older databases (created by
+// previous deploys) are missing. userStore writes that column on register,
+// so without this migration registration crashes and the request hangs.
+function runMigrations() {
+  const addColumn = (table, column, ddl) => {
+    try {
+      const result = db.exec(`PRAGMA table_info(${table})`);
+      if (!result || !result.length) return; // table doesn't exist yet
+      const names = result[0].values.map(row => row[1]);
+      if (!names.includes(column)) {
+        db.run(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+        console.log(`  ↻ Migration: added ${table}.${column}`);
+      }
+    } catch (e) {
+      console.warn(`  ⚠ Migration failed (${table}.${column}): ${e.message}`);
+    }
+  };
+  addColumn('users', 'kyc_tier', 'INTEGER DEFAULT 0');
+}
 
 function createSchema() {
   // ── Users & Auth ─────────────────────────────────────────────────────────
@@ -60,6 +82,7 @@ function createSchema() {
     locked_until INTEGER DEFAULT 0,
     last_login INTEGER DEFAULT 0,
     kyc_status TEXT DEFAULT 'none',
+    kyc_tier INTEGER DEFAULT 0,
     kyc_data TEXT DEFAULT '{}',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL

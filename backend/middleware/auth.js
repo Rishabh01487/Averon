@@ -3,21 +3,60 @@
 // ══════════════════════════════════════════════════════════════════════════════
 
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const C = require('../config/constants');
+
+// ── JWT Secrets — env var > persisted file > ephemeral random ────────────────
+// Every process that verifies tokens MUST use the SAME secret. The server may
+// run as several OS processes (Node cluster workers / PM2 instances), and each
+// one used to generate its own random secret — so a token signed by one
+// worker was rejected by the next ("session expired" right after login), and
+// every restart invalidated all tokens. We now persist generated secrets to
+// data/secrets.json so all processes and restarts share one secret. Setting
+// the JWT_SECRET / JWT_REFRESH_SECRET env vars always takes priority.
+
+const SECRETS_FILE = path.join(__dirname, '..', '..', 'data', 'secrets.json');
+
+function loadOrCreateSecret(name) {
+  if (process.env[name]) return process.env[name];
+
+  let store = {};
+  try { store = JSON.parse(fs.readFileSync(SECRETS_FILE, 'utf8')); } catch { /* not created yet */ }
+  if (typeof store[name] === 'string' && store[name]) return store[name];
+
+  const secret = crypto.randomBytes(64).toString('hex');
+  try {
+    fs.mkdirSync(path.dirname(SECRETS_FILE), { recursive: true });
+    try {
+      fs.writeFileSync(SECRETS_FILE, JSON.stringify({ ...store, [name]: secret }, null, 2), { mode: 0o600, flag: 'wx' });
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      // Another process wrote the file first — adopt its value.
+      const existing = JSON.parse(fs.readFileSync(SECRETS_FILE, 'utf8'));
+      if (typeof existing[name] === 'string' && existing[name]) return existing[name];
+      fs.writeFileSync(SECRETS_FILE, JSON.stringify({ ...existing, [name]: secret }, null, 2), { mode: 0o600 });
+    }
+    return secret;
+  } catch {
+    console.warn(`  ⚠ ${name} not set and data/ is not writable — using ephemeral random secret (tokens will invalidate on restart)`);
+    return secret;
+  }
+}
+
+const JWT_SECRET = loadOrCreateSecret('JWT_SECRET');
+const JWT_REFRESH_SECRET = loadOrCreateSecret('JWT_REFRESH_SECRET');
+
+if (!process.env.JWT_SECRET) {
+  console.log('  ℹ JWT_SECRET: using persisted secret in data/secrets.json (set the env var for permanence across redeploys)');
+}
+if (!process.env.JWT_REFRESH_SECRET) {
+  console.log('  ℹ JWT_REFRESH_SECRET: using persisted secret in data/secrets.json (set the env var for permanence across redeploys)');
+}
 
 // ── JWT Implementation (zero-dependency) ─────────────────────────────────────
 // We implement JWT from scratch using Node's crypto module.
 // This avoids the `jsonwebtoken` dependency while maintaining full JWT spec.
-
-const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(64).toString('hex');
-const JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || crypto.randomBytes(64).toString('hex');
-
-if (!process.env.JWT_SECRET) {
-  console.warn('  ⚠ JWT_SECRET not set — using random secret (tokens will invalidate on restart)');
-}
-if (!process.env.JWT_REFRESH_SECRET) {
-  console.warn('  ⚠ JWT_REFRESH_SECRET not set — using random secret');
-}
 
 function base64url(str) {
   return Buffer.from(str).toString('base64url');
@@ -105,16 +144,26 @@ async function verifyPassword(password, hash) {
 
 // ── Token Generation ─────────────────────────────────────────────────────────
 
+function getAuthSecrets() {
+  return { JWT_SECRET, JWT_REFRESH_SECRET };
+}
+
 function generateTokens(user) {
   const accessPayload = {
     userId: user.id,
     email: user.email,
     role: user.role,
     walletAddress: user.wallet_address,
+    // Unique token id — without it, two tokens issued in the same second
+    // for the same user are byte-identical, which breaks refresh rotation.
+    jti: crypto.randomUUID(),
   };
 
   const accessToken = signJWT(accessPayload, JWT_SECRET, C.AUTH.JWT_ACCESS_EXPIRY);
-  const refreshToken = signJWT({ userId: user.id, type: 'refresh' }, JWT_REFRESH_SECRET, C.AUTH.JWT_REFRESH_EXPIRY);
+  const refreshToken = signJWT(
+    { userId: user.id, type: 'refresh', jti: crypto.randomUUID() },
+    JWT_REFRESH_SECRET, C.AUTH.JWT_REFRESH_EXPIRY
+  );
 
   return { accessToken, refreshToken };
 }
@@ -204,6 +253,7 @@ function cleanExpiredSessions(db) {
 
 module.exports = {
   hashPassword, verifyPassword,
+  getAuthSecrets,
   generateTokens, verifyAccessToken, verifyRefreshToken,
   authenticate, optionalAuth, requireRole, requireAdmin,
   createSession, revokeSession, revokeAllUserSessions, cleanExpiredSessions,

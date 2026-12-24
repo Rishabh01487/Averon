@@ -11,14 +11,25 @@ const crypto = require('crypto');
 
 const cluster = require('cluster');
 const numCPUs = process.env.CLUSTER_WORKERS ? parseInt(process.env.CLUSTER_WORKERS) : (require('os').availableParallelism?.() || require('os').cpus().length);
-const isClusterMode = process.env.NODE_ENV === 'production' && process.env.CLUSTER !== 'false' && cluster.isPrimary;
+// ── Cluster mode is OPT-IN (CLUSTER=true) ─────────────────────────────────────
+// Averon keeps ALL state (in-memory SQLite, blockchain, prices, trading engine)
+// inside one process. Forking multiple workers used to (a) give every worker its
+// own random JWT secret, so tokens signed by one worker were rejected by the
+// next ("session expired" right after login), and (b) split the in-memory
+// DB/blockchain so balances and trades desync. Default is now a single process.
+const isClusterMode = process.env.NODE_ENV === 'production' && process.env.CLUSTER === 'true' && cluster.isPrimary;
 
 if (isClusterMode) {
+  // One set of auth secrets, shared with every worker, so tokens verify no
+  // matter which worker serves the request.
+  const { getAuthSecrets } = require('./backend/middleware/auth');
+  const authSecrets = getAuthSecrets();
+  console.warn(`[Averon] ⚠ CLUSTER MODE: ${numCPUs} workers each hold an independent in-memory DB/blockchain. Sessions stay valid (shared JWT secrets), but data can desync between workers.`);
   console.log(`[Averon] Primary ${process.pid} spawning ${numCPUs} workers`);
-  for (let i = 0; i < numCPUs; i++) cluster.fork();
+  for (let i = 0; i < numCPUs; i++) cluster.fork({ ...process.env, ...authSecrets });
   cluster.on('exit', (worker, code) => {
     console.log(`[Averon] Worker ${worker.process.pid} died (code ${code}). Restarting...`);
-    cluster.fork();
+    cluster.fork({ ...process.env, ...authSecrets });
   });
   process.on('SIGTERM', () => { for (const id in cluster.workers) cluster.workers[id].kill(); process.exit(0); });
   process.on('SIGINT', () => { for (const id in cluster.workers) cluster.workers[id].kill(); process.exit(0); });
@@ -1008,25 +1019,32 @@ const timerRefs = [];
 
   async function shutdown(signal) {
     console.log(`\n  ⚡ ${signal} received — shutting down gracefully...`);
-    wsServer.broadcast('system', { type: 'SHUTDOWN', message: 'Server is shutting down' });
+    // Arm the force-exit timer FIRST so a throw anywhere below can never
+    // leave the process hanging on SIGTERM (which stalls redeploys).
+    setTimeout(() => {
+      console.error('  ⚠ Force shutdown after 10s timeout');
+      process.exit(1);
+    }, 10000);
+
+    try {
+      if (wsServer && typeof wsServer._broadcastToAll === 'function') {
+        wsServer._broadcastToAll({ type: 'SHUTDOWN', message: 'Server is shutting down' });
+      }
+    } catch { /* best-effort notify */ }
+
     timerRefs.forEach(t => clearInterval(t));
 
     // Stop P2P node (closes all peer connections)
     if (p2pNode) p2pNode.stop();
 
-    // Close MongoDB connection
-    await closeMongo();
+    // Close MongoDB connection (best-effort)
+    try { await closeMongo(); } catch { /* ignore close errors */ }
 
     httpServer.close(() => {
       DB.persist();
       console.log('  ✅ Connections closed. Goodbye.\n');
       process.exit(0);
     });
-
-    setTimeout(() => {
-      console.error('  ⚠ Force shutdown after 10s timeout');
-      console.log('Would have exited but continuing...');
-    }, 10000);
   }
 
   process.on('SIGTERM', () => shutdown('SIGTERM'));

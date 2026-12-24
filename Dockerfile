@@ -32,6 +32,7 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
   CMD node -e "require('http').get('http://localhost:'+(process.env.PORT||4200)+'/health',r=>{let b='';r.on('data',c=>b+=c);r.on('end',()=>{const j=JSON.parse(b);process.exit(j.status==='healthy'?0:1)})}).on('error',()=>process.exit(1))"
 
 ENV NODE_ENV=production
-ENV CLUSTER=true
+# Single process: all state (in-memory DB, blockchain) must live in ONE process
+ENV CLUSTER=false
 
 CMD ["node", "server.js"]
