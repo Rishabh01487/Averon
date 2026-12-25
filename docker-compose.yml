@@ -23,7 +23,8 @@ services:
       - .env
     environment:
       - NODE_ENV=production
-      - CLUSTER=true
+      # Single process on purpose: in-memory DB/blockchain state must not fork.
+      - CLUSTER=false
     restart: unless-stopped
     stop_grace_period: 15s
     healthcheck:

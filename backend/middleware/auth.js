@@ -3,20 +3,76 @@
 // ══════════════════════════════════════════════════════════════════════════════
 
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const C = require('../config/constants');
 
 // ── JWT Implementation (zero-dependency) ─────────────────────────────────────
 // We implement JWT from scratch using Node's crypto module.
 // This avoids the `jsonwebtoken` dependency while maintaining full JWT spec.
 
-const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(64).toString('hex');
-const JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || crypto.randomBytes(64).toString('hex');
+// ── JWT Secret Resolution ───────────────────────────────────────────────────────
+// Order of precedence:
+//   1. JWT_SECRET / JWT_REFRESH_SECRET environment variables (recommended on
+//      hosting platforms with ephemeral disks, e.g. Render free tier).
+//   2. data/secrets.json — generated ONCE and shared by every process/worker,
+//      so all workers verify tokens with the same secret and sessions
+//      survive restarts while the disk persists.
+//   3. Ephemeral random fallback (last resort — tokens invalidate on restart).
+
+const DATA_DIR = path.join(__dirname, '..', '..', 'data');
+const SECRETS_PATH = path.join(DATA_DIR, 'secrets.json');
+
+function _readSecretsFile() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(SECRETS_PATH, 'utf8'));
+    if (raw &&
+        typeof raw.jwtSecret === 'string' && raw.jwtSecret.length >= 32 &&
+        typeof raw.jwtRefreshSecret === 'string' && raw.jwtRefreshSecret.length >= 32) {
+      return raw;
+    }
+  } catch {}
+  return null;
+}
+
+// Materialise the shared secrets file. Safe to call multiple times and from
+// multiple processes (exclusive O_EXCL create; losers adopt the winner's
+// file). The cluster primary calls this before forking workers so every
+// worker is guaranteed to verify tokens with the same secret.
+function ensureAuthSecrets() {
+  if (process.env.JWT_SECRET && process.env.JWT_REFRESH_SECRET) return;
+  if (_readSecretsFile()) return;
+  try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch {}
+  const candidate = {
+    jwtSecret: crypto.randomBytes(64).toString('hex'),
+    jwtRefreshSecret: crypto.randomBytes(64).toString('hex'),
+    generatedAt: new Date().toISOString(),
+  };
+  try {
+    const fd = fs.openSync(SECRETS_PATH, 'wx'); // fails with EEXIST if another process won
+    fs.writeFileSync(fd, JSON.stringify(candidate, null, 2) + '\n');
+    fs.closeSync(fd);
+    return;
+  } catch (err) {
+    if (err.code !== 'EEXIST') throw err;
+    // Another process is creating it right now — give it a moment, then adopt.
+    for (let i = 0; i < 50 && !_readSecretsFile(); i++) {
+      const spin = Date.now() + 20;
+      while (Date.now() < spin) {}
+    }
+  }
+}
+
+ensureAuthSecrets();
+const _fileSecrets = _readSecretsFile();
+const JWT_SECRET = process.env.JWT_SECRET || _fileSecrets?.jwtSecret || crypto.randomBytes(64).toString('hex');
+const JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || _fileSecrets?.jwtRefreshSecret || crypto.randomBytes(64).toString('hex');
 
 if (!process.env.JWT_SECRET) {
-  console.warn('  ⚠ JWT_SECRET not set — using random secret (tokens will invalidate on restart)');
+  console.warn('  ⚠ JWT_SECRET not set — using ' + (_fileSecrets ? 'shared data/secrets.json (survives restarts on persistent disks)' : 'random secret (tokens will invalidate on restart)'));
 }
 if (!process.env.JWT_REFRESH_SECRET) {
-  console.warn('  ⚠ JWT_REFRESH_SECRET not set — using random secret');
+  console.warn('  ⚠ JWT_REFRESH_SECRET not set — using ' + (_fileSecrets ? 'shared data/secrets.json' : 'random secret'));
 }
 
 function base64url(str) {
@@ -45,7 +101,7 @@ function signJWT(payload, secret, expiresIn) {
     expSeconds = expiresIn || 900;
   }
 
-  const fullPayload = { ...payload, iat: now, exp: now + expSeconds };
+  const fullPayload = { ...payload, jti: crypto.randomUUID(), iat: now, exp: now + expSeconds };
   const headerB64 = base64url(JSON.stringify(header));
   const payloadB64 = base64url(JSON.stringify(fullPayload));
   const signature = crypto.createHmac('sha256', secret)
@@ -207,5 +263,5 @@ module.exports = {
   generateTokens, verifyAccessToken, verifyRefreshToken,
   authenticate, optionalAuth, requireRole, requireAdmin,
   createSession, revokeSession, revokeAllUserSessions, cleanExpiredSessions,
-  signJWT, verifyJWT,
+  signJWT, verifyJWT, ensureAuthSecrets,
 };

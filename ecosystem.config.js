@@ -11,8 +11,10 @@ module.exports = {
   apps: [{
     name: 'averon',
     script: 'server.js',
-    instances: process.env.CLUSTER_WORKERS || 'max',
-    exec_mode: 'cluster',
+    // Single process on purpose — all state (DB, blockchain, trading engine)
+    // lives in process memory; multiple instances would corrupt it.
+    instances: 1,
+    exec_mode: 'fork',
     env: {
       NODE_ENV: 'development',
       PORT: 4200,
@@ -20,7 +22,6 @@ module.exports = {
     env_production: {
       NODE_ENV: 'production',
       PORT: 4200,
-      CLUSTER: 'true',
     },
     max_memory_restart: '1G',
     error_file: './logs/err.log',

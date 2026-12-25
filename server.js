@@ -11,10 +11,20 @@ const crypto = require('crypto');
 
 const cluster = require('cluster');
 const numCPUs = process.env.CLUSTER_WORKERS ? parseInt(process.env.CLUSTER_WORKERS) : (require('os').availableParallelism?.() || require('os').cpus().length);
-const isClusterMode = process.env.NODE_ENV === 'production' && process.env.CLUSTER !== 'false' && cluster.isPrimary;
+// Cluster mode is OPT-IN (CLUSTER=true). The default — including on hosting
+// platforms like Render that set NODE_ENV=production — is a SINGLE process:
+// the whole app state (SQLite-in-WASM database, blockchain, trading engine,
+// price ticker) lives in process memory, and each cluster worker used to also
+// generate its own random JWT secret, so tokens signed by one worker were
+// rejected by the next → instant "Session expired" after every login.
+const isClusterMode = process.env.CLUSTER === 'true' && cluster.isPrimary;
 
 if (isClusterMode) {
-  console.log(`[Averon] Primary ${process.pid} spawning ${numCPUs} workers`);
+  // The primary materialises the shared auth-secrets file BEFORE forking so
+  // every worker verifies tokens with the same secret.
+  require('./backend/middleware/auth').ensureAuthSecrets();
+  console.log(`[Averon] Primary ${process.pid} spawning ${numCPUs} workers (CLUSTER=true)`);
+  console.log('[Averon] ⚠ NOTE: database/blockchain state is per-worker and NOT shared in cluster mode — a single process is strongly recommended');
   for (let i = 0; i < numCPUs; i++) cluster.fork();
   cluster.on('exit', (worker, code) => {
     console.log(`[Averon] Worker ${worker.process.pid} died (code ${code}). Restarting...`);
@@ -687,19 +697,29 @@ const timerRefs = [];
 
   async function shutdown(signal) {
     console.log(`\n  ⚡ ${signal} received — shutting down gracefully...`);
-    wsServer.broadcast('system', { type: 'SHUTDOWN', message: 'Server is shutting down' });
-    timerRefs.forEach(t => clearInterval(t));
 
-    httpServer.close(() => {
-      DB.persist();
-      console.log('  ✅ Connections closed. Goodbye.\n');
-      process.exit(0);
-    });
-
+    // Arm the force-exit timer FIRST so no failure below can hang the process
+    // (previously a TypeError in the broadcast call skipped both the close()
+    // and this timer, leaving the process hanging on SIGTERM forever and
+    // stalling every deploy/restart).
     setTimeout(() => {
       console.error('  ⚠ Force shutdown after 10s timeout');
       process.exit(1);
-    }, 10000);
+    }, 10000).unref();
+
+    try { wsServer._broadcastToAll({ type: 'SHUTDOWN', message: 'Server is shutting down' }); } catch (e) {
+      console.warn('  ⚠ WebSocket shutdown broadcast failed:', e.message);
+    }
+    timerRefs.forEach(t => clearInterval(t));
+
+    try { DB.persist(); } catch (e) {
+      console.warn('  ⚠ DB persist on shutdown failed:', e.message);
+    }
+
+    httpServer.close(() => {
+      console.log('  ✅ Connections closed. Goodbye.\n');
+      process.exit(0);
+    });
   }
 
   process.on('SIGTERM', () => shutdown('SIGTERM'));
